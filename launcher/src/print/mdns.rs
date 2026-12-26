@@ -96,11 +96,19 @@ fn is_eligible_multicast_ip(ip: Ipv4Addr) -> bool {
     !ip.is_loopback() && !ip.is_unspecified()
 }
 
+/// A physical IPv4 interface that can multicast, with its subnet mask used for
+/// unicast discovery fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PhysicalInterface {
+    pub ip: Ipv4Addr,
+    pub netmask: Ipv4Addr,
+}
+
 /// The IPv4 addresses of physical interfaces that are up and can multicast,
 /// excluding loopback and VPN/tunnel interfaces (`tun*`, `tap*`, `tailscale*`,
 /// `utun*`, `wg*`) so LAN mDNS queries never route into a VPN tunnel.
 #[cfg(unix)]
-pub(crate) fn physical_interfaces() -> Vec<Ipv4Addr> {
+pub(crate) fn physical_interfaces() -> Vec<PhysicalInterface> {
     let mut found = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills a list that freeifaddrs releases; entries are read only in between.
@@ -128,8 +136,18 @@ pub(crate) fn physical_interfaces() -> Vec<Ipv4Addr> {
             {
                 let address = &*(e.ifa_addr as *const libc::sockaddr_in);
                 let ip = Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr));
-                if is_eligible_multicast_ip(ip) && !found.contains(&ip) {
-                    found.push(ip);
+                if is_eligible_multicast_ip(ip) {
+                    let netmask = if !e.ifa_netmask.is_null()
+                        && (*e.ifa_netmask).sa_family as libc::c_int == libc::AF_INET
+                    {
+                        let mask = &*(e.ifa_netmask as *const libc::sockaddr_in);
+                        Ipv4Addr::from(u32::from_be(mask.sin_addr.s_addr))
+                    } else {
+                        Ipv4Addr::new(255, 255, 255, 0)
+                    };
+                    if !found.iter().any(|i: &PhysicalInterface| i.ip == ip) {
+                        found.push(PhysicalInterface { ip, netmask });
+                    }
                 }
             }
             entry = e.ifa_next;
@@ -140,8 +158,30 @@ pub(crate) fn physical_interfaces() -> Vec<Ipv4Addr> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn physical_interfaces() -> Vec<Ipv4Addr> {
+pub(crate) fn physical_interfaces() -> Vec<PhysicalInterface> {
     Vec::new()
+}
+
+/// Upper bound of hosts probed by the unicast fallback on one interface.
+/// Home LANs are /24 (254 hosts); larger subnets are capped so the scan stays
+/// bounded and does not flood a network.
+const MAX_UNICAST_HOSTS: usize = 1024;
+
+/// Every usable host address in the interface's subnet (network+1 .. broadcast-1),
+/// excluding the network and broadcast addresses, capped at
+/// [`MAX_UNICAST_HOSTS`]. Returns an empty list for /31 and /32 links.
+fn subnet_hosts(ip: Ipv4Addr, netmask: Ipv4Addr) -> Vec<Ipv4Addr> {
+    let ip_u = u32::from(ip);
+    let mask = u32::from(netmask);
+    let network = ip_u & mask;
+    let broadcast = network | !mask;
+    let mut hosts = Vec::new();
+    let mut current = network.saturating_add(1);
+    while current < broadcast && hosts.len() < MAX_UNICAST_HOSTS {
+        hosts.push(Ipv4Addr::from(current));
+        current = current.saturating_add(1);
+    }
+    hosts
 }
 
 /// Sends the socket's multicast out of the interface with `address`.
@@ -175,31 +215,35 @@ pub fn browse_services(service_types: &[&str], wait: Duration) -> Result<Vec<Ser
     let destination = SocketAddrV4::new(GROUP, PORT);
     let interfaces = physical_interfaces();
 
-    // Open one socket bound to each physical interface IP so both the outbound
-    // multicast source IP and unicast replies stay on the LAN interface even
-    // when a VPN / Tailscale tunnel holds the default route.
-    let mut sockets: Vec<UdpSocket> = Vec::new();
-    for ip in &interfaces {
-        if let Ok(sock) = UdpSocket::bind((*ip, 0)) {
+    // One socket per physical interface, optionally knowing its subnet so the
+    // unicast fallback can probe every host. The interface IP is kept as the
+    // multicast source even when a VPN / Tailscale tunnel holds the default route.
+    struct BoundSocket {
+        iface: Option<PhysicalInterface>,
+        socket: UdpSocket,
+    }
+    let mut bound: Vec<BoundSocket> = Vec::new();
+    for iface in &interfaces {
+        if let Ok(sock) = UdpSocket::bind((iface.ip, 0)) {
             let _ = sock.set_multicast_ttl_v4(255);
-            let _ = multicast_from(&sock, ip);
+            let _ = multicast_from(&sock, &iface.ip);
             let _ = sock.set_nonblocking(true);
-            sockets.push(sock);
+            bound.push(BoundSocket { iface: Some(*iface), socket: sock });
         }
     }
-    if sockets.is_empty() {
+    if bound.is_empty() {
         let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| format!("cannot search the network: {e}"))?;
         let _ = sock.set_multicast_ttl_v4(255);
         let _ = sock.set_nonblocking(true);
-        sockets.push(sock);
+        bound.push(BoundSocket { iface: None, socket: sock });
     }
 
     let ask = |questions: &[(String, u16)]| -> Result<(), String> {
         let packet = query(questions);
         let mut last = None;
         let mut sent = false;
-        for sock in &sockets {
-            match sock.send_to(&packet, destination) {
+        for b in &bound {
+            match b.socket.send_to(&packet, destination) {
                 Ok(_) => sent = true,
                 Err(e) => last = Some(e),
             }
@@ -212,7 +256,19 @@ pub fn browse_services(service_types: &[&str], wait: Duration) -> Result<Vec<Ser
         Ok(())
     };
 
+    // Multicast discovery is unavailable on some Wi-Fi chips/AP combinations
+    // (broken multicast RX or same-band multicast suppression). Probe every
+    // host of each local subnet once with a QU unicast query; compliant and
+    // QU-capable receivers answer straight back to the ephemeral socket.
     let services: Vec<(String, u16)> = service_types.iter().map(|s| ((*s).to_string(), TYPE_PTR)).collect();
+    let unicast_packet = query(&services);
+    for b in &bound {
+        let Some(iface) = b.iface else { continue };
+        for host in subnet_hosts(iface.ip, iface.netmask) {
+            let _ = b.socket.send_to(&unicast_packet, SocketAddrV4::new(host, PORT));
+        }
+    }
+
     let mut records = Records::for_services(wanted);
     let start = Instant::now();
     let mut buf = [0u8; 9000];
@@ -237,8 +293,8 @@ pub fn browse_services(service_types: &[&str], wait: Duration) -> Result<Vec<Ser
             }
         }
         let mut got_any = false;
-        for sock in &sockets {
-            while let Ok((n, _)) = sock.recv_from(&mut buf) {
+        for b in &bound {
+            while let Ok((n, _)) = b.socket.recv_from(&mut buf) {
                 records.read(&buf[..n]);
                 got_any = true;
             }
@@ -656,5 +712,31 @@ mod tests {
             assert!(!is_tunnel_interface("eth0"));
             assert!(!is_tunnel_interface("wlan0"));
         }
+    }
+
+    #[test]
+    fn subnet_hosts_covers_a_full_24_without_network_or_broadcast() {
+        let hosts = subnet_hosts(Ipv4Addr::new(192, 168, 31, 158), Ipv4Addr::new(255, 255, 255, 0));
+        assert_eq!(hosts.len(), 254);
+        assert_eq!(hosts.first().unwrap(), &Ipv4Addr::new(192, 168, 31, 1));
+        assert_eq!(hosts.last().unwrap(), &Ipv4Addr::new(192, 168, 31, 254));
+        assert!(!hosts.contains(&Ipv4Addr::new(192, 168, 31, 0)));
+        assert!(!hosts.contains(&Ipv4Addr::new(192, 168, 31, 255)));
+        // The interface's own address is probed too; it simply does not answer itself.
+        assert!(hosts.contains(&Ipv4Addr::new(192, 168, 31, 158)));
+    }
+
+    #[test]
+    fn subnet_hosts_is_empty_for_point_to_point_and_host_routes() {
+        assert!(subnet_hosts(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(255, 255, 255, 255)).is_empty());
+        // /31 has only network and broadcast, so there is no host to probe.
+        assert!(subnet_hosts(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(255, 255, 255, 254)).is_empty());
+    }
+
+    #[test]
+    fn subnet_hosts_caps_large_subnets() {
+        let hosts = subnet_hosts(Ipv4Addr::new(10, 1, 2, 3), Ipv4Addr::new(0, 0, 0, 0));
+        assert_eq!(hosts.len(), MAX_UNICAST_HOSTS);
+        assert_eq!(hosts.first().unwrap(), &Ipv4Addr::new(0, 0, 0, 1));
     }
 }
