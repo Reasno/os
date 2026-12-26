@@ -3,7 +3,8 @@
 //! directly and nothing else on the device needs to browse.
 
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -207,106 +208,144 @@ fn multicast_from(_socket: &UdpSocket, _address: &Ipv4Addr) -> std::io::Result<(
     Ok(())
 }
 
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const SENDS_PER_TICK: usize = 16;
+const REPLIES_PER_TICK: usize = 64;
+
+#[derive(Default)]
+struct PendingQueries {
+    multicast: VecDeque<Vec<u8>>,
+    hosts: VecDeque<Ipv4Addr>,
+}
+
+#[derive(Default)]
+struct SendStatus {
+    sent_any: bool,
+    last_error: Option<io::Error>,
+}
+
+impl SendStatus {
+    /// A temporarily blocked datagram must stay at the front of its queue.
+    fn dequeue(&mut self, result: io::Result<usize>) -> bool {
+        match result {
+            Ok(_) => self.sent_any = true,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                self.last_error.get_or_insert(e);
+                return false;
+            }
+            Err(e) => self.last_error = Some(e),
+        }
+        true
+    }
+}
+
+impl PendingQueries {
+    fn queue_multicast(&mut self, packet: &[u8]) {
+        // A scheduled repeat may already be waiting for space on this socket.
+        if !self.multicast.iter().any(|queued| queued == packet) {
+            self.multicast.push_back(packet.to_vec());
+        }
+    }
+
+    fn send_batch(&mut self, browse: &[u8], status: &mut SendStatus, mut send: impl FnMut(Ipv4Addr, &[u8]) -> io::Result<usize>) {
+        let mut budget = SENDS_PER_TICK;
+        while budget > 0 {
+            let Some(packet) = self.multicast.front() else { break };
+            budget -= 1;
+            if !status.dequeue(send(GROUP, packet)) {
+                break;
+            }
+            self.multicast.pop_front();
+        }
+        for _ in 0..budget {
+            let Some(&host) = self.hosts.front() else { break };
+            if !status.dequeue(send(host, browse)) {
+                break;
+            }
+            self.hosts.pop_front();
+        }
+    }
+}
+
 /// Asks the local network for the given mDNS service types (e.g.
 /// `["_airplay._tcp.local"]`) across every physical non-tunnel IPv4 interface
 /// and returns all instances that answer within `wait`.
 pub fn browse_services(service_types: &[&str], wait: Duration) -> Result<Vec<ServiceInstance>, String> {
-    let wanted: BTreeSet<String> = service_types.iter().map(|s| s.to_lowercase()).collect();
-    let destination = SocketAddrV4::new(GROUP, PORT);
-    let interfaces = physical_interfaces();
-
-    // One socket per physical interface, optionally knowing its subnet so the
-    // unicast fallback can probe every host. The interface IP is kept as the
-    // multicast source even when a VPN / Tailscale tunnel holds the default route.
-    struct BoundSocket {
-        iface: Option<PhysicalInterface>,
-        socket: UdpSocket,
-    }
-    let mut bound: Vec<BoundSocket> = Vec::new();
-    for iface in &interfaces {
+    let mut bound = Vec::new();
+    for iface in physical_interfaces() {
         if let Ok(sock) = UdpSocket::bind((iface.ip, 0)) {
+            if sock.set_nonblocking(true).is_err() {
+                continue;
+            }
             let _ = sock.set_multicast_ttl_v4(255);
             let _ = multicast_from(&sock, &iface.ip);
-            let _ = sock.set_nonblocking(true);
-            bound.push(BoundSocket { iface: Some(*iface), socket: sock });
+            let hosts = subnet_hosts(iface.ip, iface.netmask).into();
+            bound.push((sock, PendingQueries { hosts, ..Default::default() }));
         }
     }
     if bound.is_empty() {
         let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| format!("cannot search the network: {e}"))?;
+        sock.set_nonblocking(true).map_err(|e| format!("cannot search the network: {e}"))?;
         let _ = sock.set_multicast_ttl_v4(255);
-        let _ = sock.set_nonblocking(true);
-        bound.push(BoundSocket { iface: None, socket: sock });
+        bound.push((sock, PendingQueries::default()));
     }
+    browse_on(bound, service_types, wait, |socket, packet, dest| socket.send_to(packet, SocketAddrV4::new(dest, PORT)))
+}
 
-    let ask = |questions: &[(String, u16)]| -> Result<(), String> {
-        let packet = query(questions);
-        let mut last = None;
-        let mut sent = false;
-        for b in &bound {
-            match b.socket.send_to(&packet, destination) {
-                Ok(_) => sent = true,
-                Err(e) => last = Some(e),
-            }
-        }
-        if !sent {
-            if let Some(e) = last {
-                return Err(format!("cannot search the network: {e}"));
-            }
-        }
-        Ok(())
-    };
-
-    // Multicast discovery is unavailable on some Wi-Fi chips/AP combinations
-    // (broken multicast RX or same-band multicast suppression). Probe every
-    // host of each local subnet once with a QU unicast query; compliant and
-    // QU-capable receivers answer straight back to the ephemeral socket.
+fn browse_on(
+    mut bound: Vec<(UdpSocket, PendingQueries)>,
+    service_types: &[&str],
+    wait: Duration,
+    mut send: impl FnMut(&UdpSocket, &[u8], Ipv4Addr) -> io::Result<usize>,
+) -> Result<Vec<ServiceInstance>, String> {
     let services: Vec<(String, u16)> = service_types.iter().map(|s| ((*s).to_string(), TYPE_PTR)).collect();
-    let unicast_packet = query(&services);
-    for b in &bound {
-        let Some(iface) = b.iface else { continue };
-        for host in subnet_hosts(iface.ip, iface.netmask) {
-            let _ = b.socket.send_to(&unicast_packet, SocketAddrV4::new(host, PORT));
-        }
-    }
-
-    let mut records = Records::for_services(wanted);
+    let browse = query(&services);
+    let mut records = Records::for_services(service_types.iter().map(|s| s.to_lowercase()).collect());
+    let mut status = SendStatus::default();
     let start = Instant::now();
     let mut buf = [0u8; 9000];
     let mut asked = 0;
     let mut followed = false;
     loop {
+        // Drain replies before retrying sends, including replies from the last tick.
+        for (socket, _) in &bound {
+            for _ in 0..REPLIES_PER_TICK {
+                let Ok((n, _)) = socket.recv_from(&mut buf) else { break };
+                records.read(&buf[..n]);
+            }
+        }
         let elapsed = start.elapsed();
         if elapsed >= wait {
             break;
         }
+        let mut ask = |packet: &[u8]| {
+            for (_, pending) in &mut bound {
+                pending.queue_multicast(packet);
+            }
+        };
         let next_ask = Duration::from_millis(400 * asked as u64 + 400 * (asked as u64 * asked as u64) / 2);
         if asked < 3 && elapsed >= next_ask {
-            ask(&services)?;
+            ask(&browse);
             asked += 1;
         } else if asked >= 3 && !followed && elapsed >= wait / 2 {
             followed = true;
             let missing = records.missing();
-            if !missing.is_empty() {
-                for chunk in missing.chunks(8) {
-                    ask(chunk)?;
-                }
+            for chunk in missing.chunks(8) {
+                ask(&query(chunk));
             }
         }
-        let mut got_any = false;
-        for b in &bound {
-            while let Ok((n, _)) = b.socket.recv_from(&mut buf) {
-                records.read(&buf[..n]);
-                got_any = true;
-            }
+        for (socket, pending) in &mut bound {
+            pending.send_batch(&browse, &mut status, |dest, packet| send(socket, packet, dest));
         }
-        if !got_any {
-            let left = wait.saturating_sub(start.elapsed()).min(Duration::from_millis(25));
-            if !left.is_zero() {
-                std::thread::sleep(left);
-            }
+        std::thread::sleep(wait.saturating_sub(start.elapsed()).min(POLL_INTERVAL));
+    }
+    let found = records.instances_found();
+    if found.is_empty() && !status.sent_any {
+        if let Some(e) = status.last_error {
+            return Err(format!("cannot search the network: {e}"));
         }
     }
-    Ok(records.instances_found())
+    Ok(found)
 }
 
 /// Asks the network for IPP printers and returns those that answer within `wait`.
@@ -738,5 +777,57 @@ mod tests {
         let hosts = subnet_hosts(Ipv4Addr::new(10, 1, 2, 3), Ipv4Addr::new(0, 0, 0, 0));
         assert_eq!(hosts.len(), MAX_UNICAST_HOSTS);
         assert_eq!(hosts.first().unwrap(), &Ipv4Addr::new(0, 0, 0, 1));
+    }
+
+    #[test]
+    fn blocked_multicast_does_not_hide_replies_or_skip_a_blocked_unicast_host() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let responder = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let first = Ipv4Addr::new(192, 0, 2, 1);
+        let second = Ipv4Addr::new(192, 0, 2, 2);
+        let pending = PendingQueries { hosts: [first, second].into(), ..Default::default() };
+        let mut attempts = Vec::new();
+        let mut blocked_once = false;
+        let found = browse_on(vec![(socket, pending)], &[IPP, IPPS], Duration::from_millis(250), |sock, packet, dest| {
+            if dest == GROUP {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            attempts.push(dest);
+            if dest == second && !blocked_once {
+                blocked_once = true;
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let reply = if dest == first { answer("_ipp", 631) } else { answer("_ipps", 443) };
+            responder.send_to(&reply, sock.local_addr()?)?;
+            Ok(packet.len())
+        }).unwrap();
+        assert_eq!(attempts, [first, second, second]);
+        assert_eq!(found.iter().map(|d| (d.service.as_str(), d.port)).collect::<Vec<_>>(), [(IPP, 631), (IPPS, 443)]);
+    }
+
+    #[test]
+    fn large_subnet_yields_between_batches_and_new_multicast_goes_first() {
+        let hosts = subnet_hosts(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(255, 255, 255, 0));
+        let mut pending = PendingQueries { hosts: hosts.clone().into(), ..Default::default() };
+        let mut status = SendStatus::default();
+        let mut visits = Vec::new();
+        pending.send_batch(&[], &mut status, |dest, _| { visits.push(dest); Ok(1) });
+        assert_eq!(visits, hosts[..SENDS_PER_TICK]);
+        pending.queue_multicast(&[1]);
+        visits.clear();
+        pending.send_batch(&[], &mut status, |dest, _| { visits.push(dest); Ok(1) });
+        assert_eq!(visits[0], GROUP);
+        assert_eq!(visits[1..], hosts[SENDS_PER_TICK..2 * SENDS_PER_TICK - 1]);
+    }
+
+    #[test]
+    fn reports_a_permanent_error_if_no_query_could_be_sent() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let err = browse_on(vec![(socket, PendingQueries::default())], &[IPP], POLL_INTERVAL, |_, _, _| {
+            Err(io::Error::new(io::ErrorKind::NetworkUnreachable, "no route"))
+        }).unwrap_err();
+        assert!(err.contains("no route"), "{err}");
     }
 }
