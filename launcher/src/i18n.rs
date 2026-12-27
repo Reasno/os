@@ -713,6 +713,8 @@ strings! {
     SshStopped => "未运行", "Not running";
     SshLogin => "登录地址", "Log In With";
     SshNeedsNetwork => "连接网络后显示", "Shown once connected";
+    SshSleepHint => "睡眠期间无法使用 SSH", "SSH is unavailable during sleep";
+    SshSleepHintBody => "需要保持远程连接时，在设置 → 电池中把对应的自动睡眠选项设为「永不」。", "To stay reachable, set the relevant sleep timer to Never in Settings → Battery.";
     SshKeys => "公钥", "Public Keys";
     SshKeyCount => "{} 个", "{}";
     SshNoKeys => "没有公钥，无法登录", "None, logins are refused";

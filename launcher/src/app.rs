@@ -11248,6 +11248,9 @@ impl App {
                                 Some(n) => T::SshKeyCount.fmt(l, &[&n.to_string()]),
                             };
                             items.push(Item::info(t(T::SshKeys), keys));
+                            if snap.power.contains(&PowerAction::Sleep) {
+                                items.push(Item::notice(t(T::SshSleepHint), t(T::SshSleepHintBody)));
+                            }
                         }
                     }
                 }
@@ -14631,6 +14634,7 @@ mod tests {
         use gizlet_launcher::store::Account;
         let prefix = test_prefix("remote");
         let mut app = App::with_prefix(prefix.clone(), None);
+        app.settings.language = Language::En;
         // The system's own reports would replace the address this test gives.
         let online = |app: &mut App| {
             let mut snapshot = crate::system::probe(std::env::temp_dir());
