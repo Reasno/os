@@ -3224,6 +3224,8 @@ mod runner_tests {
             about_steps: std::cell::Cell::new(0),
             qr: None,
             channel: Some(Channel::Stable),
+            liked: None,
+            like_pending: false,
         }
     }
 

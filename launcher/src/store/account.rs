@@ -174,6 +174,16 @@ fn session_aside(dir: &Path, what: &str) -> PathBuf {
     dir.join(format!("session.{}-{nanos}.{what}", std::process::id()))
 }
 
+/// A like on a gizlet as `PUT|DELETE /api/v1/me/likes/{repo}` answers.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct LikeState {
+    #[serde(default)]
+    pub repo: String,
+    pub liked: bool,
+    #[serde(default)]
+    pub likes: u64,
+}
+
 impl Store {
     fn device_id_path(&self) -> PathBuf {
         self.dir.join("device-id")
@@ -538,6 +548,39 @@ impl Store {
         let bytes = Self::official_request(reqwest::Method::GET, &url, vec![auth], None)?;
         let connection: Connection = serde_json::from_slice(&bytes).map_err(other)?;
         Ok(connection.connected_at.is_some())
+    }
+
+    /// The bearer header of the signed-in device, or a 401 as the site would answer.
+    fn signed_in_auth(&self) -> Result<(String, String), Error> {
+        if self.account().is_none() {
+            return Err(Error::Api { status: 401, code: "unauthorized".into(), message: "sign in first".into() });
+        }
+        Self::read_header_file(&self.session_path())
+    }
+
+    /// The gizlets the signed-in account likes (`GET /api/v1/me/likes`, at most 1000).
+    pub fn liked_repos(&self) -> Result<Vec<String>, Error> {
+        #[derive(Deserialize)]
+        struct Likes {
+            #[serde(default)]
+            likes: Vec<String>,
+        }
+        let auth = self.signed_in_auth()?;
+        let url = format!("{}/api/v1/me/likes", self.official());
+        let bytes = Self::official_request(reqwest::Method::GET, &url, vec![auth], None)?;
+        let likes: Likes = serde_json::from_slice(&bytes).map_err(other)?;
+        Ok(likes.likes)
+    }
+
+    /// Likes (`liked = true`) or unlikes `repo` as the signed-in account; the site
+    /// keeps one like per account and gizlet, so either can be sent again safely.
+    pub fn set_liked(&self, repo: &str, liked: bool) -> Result<LikeState, Error> {
+        let repo = super::repo_path(repo)?;
+        let auth = self.signed_in_auth()?;
+        let url = format!("{}/api/v1/me/likes/{}", self.official(), repo);
+        let method = if liked { reqwest::Method::PUT } else { reqwest::Method::DELETE };
+        let bytes = Self::official_request(method, &url, vec![auth], None)?;
+        serde_json::from_slice(&bytes).map_err(other)
     }
 
     /// Reads the keys the official site signs Wi-Fi Access tickets with

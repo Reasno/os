@@ -59,6 +59,9 @@ usage: gizlet <command>
                          earlier ones too, count toward the account's Fame,
                          and apps' AI uses its account
   store logout           sign this device out
+  store like LINK        like a gizlet as this device's signed-in account
+  store unlike LINK      take that like back
+  store likes            list the gizlets this device's account likes
 
   ai status              show whether apps may use AI and the account
   ai enable|disable      let apps use AI through http://127.0.0.1:8766/v1,
@@ -1114,6 +1117,28 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
                 let _ = crate::remote::stop();
             }
             println!("signed out");
+            Ok(())
+        }
+        ["like", link] | ["unlike", link] => {
+            let want = args[0] == "like";
+            let repo = store.resolve(link).map_err(fail)?;
+            let state = store.set_liked(&repo, want).map_err(fail)?;
+            let name = if state.repo.is_empty() { repo } else { state.repo };
+            if state.liked {
+                println!("liked {name} ({} likes)", state.likes);
+            } else {
+                println!("no longer liking {name} ({} likes)", state.likes);
+            }
+            Ok(())
+        }
+        ["likes"] => {
+            let repos = store.liked_repos().map_err(fail)?;
+            if repos.is_empty() {
+                println!("no liked gizlets");
+            }
+            for repo in repos {
+                println!("{repo}");
+            }
             Ok(())
         }
         _ => Err(format!("wrong arguments for store\n{USAGE}")),

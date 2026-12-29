@@ -7834,6 +7834,15 @@ impl App {
                     self.store_last_error = Some(error.to_string());
                     self.toast(self.store_error_text(&error));
                 }
+                Note::LikeFailed(error) => {
+                    self.store_last_error = Some(error.to_string());
+                    let text = if matches!(error, gizlet_launcher::store::Error::Api { status: 401, .. }) {
+                        T::StoreSignInExpired.get(l).to_string()
+                    } else {
+                        self.store_error_text(&error)
+                    };
+                    self.toast(text);
+                }
                 Note::SignedIn(who) => {
                     self.toast(T::StoreSignedIn.fmt(l, &[&who]));
                     // Wi-Fi Access is on once the handheld is signed in, until switched off.
@@ -8250,6 +8259,10 @@ impl App {
                         return;
                     }
                     DetailFocus::Links(i) => detail.qr = Some(i),
+                    DetailFocus::Like => {
+                        self.store.toggle_like();
+                        return;
+                    }
                     DetailFocus::About => {}
                 },
                 Action::Start => {
@@ -15153,6 +15166,7 @@ mod tests {
             repo: repo.into(), preview: None, data: storefront::Load::Ready(detail),
             focus: DetailFocus::Actions(0), viewer: None, qr: None,
             about_step: 0, about_steps: Default::default(), channel: None,
+            liked: None, like_pending: false,
         });
         app.sync_store_asset_probe();
         wait_for(&mut app, |a| !a.store_asset_probe_checking());
@@ -15189,6 +15203,7 @@ mod tests {
             repo: repo.into(), preview: None, data: storefront::Load::Ready(detail),
             focus: DetailFocus::Actions(0), viewer: None, qr: None,
             about_step: 0, about_steps: Default::default(), channel: None,
+            liked: None, like_pending: false,
         });
         app.sync_store_asset_probe();
         wait_for(&mut app, |a| !a.store_asset_probe_checking());

@@ -33,6 +33,24 @@ struct Seen {
 
 const PACKAGE: &[u8] = b"not really a package";
 
+/// The like list before `request` (the last entry of `seen`), replayed from the likes it changed.
+fn likes_before(seen: &[Seen]) -> Vec<String> {
+    let mut likes: Vec<String> = Vec::new();
+    for s in seen.iter().take(seen.len().saturating_sub(1)) {
+        let Some(repo) = s.path.strip_prefix("/api/v1/me/likes/") else { continue };
+        if s.headers.get("authorization").is_none_or(|a| !a.starts_with("Bearer session-")) {
+            continue;
+        }
+        let repo = repo.to_string();
+        match s.method.as_str() {
+            "PUT" if !likes.iter().any(|r| r.eq_ignore_ascii_case(&repo)) => likes.push(repo),
+            "DELETE" => likes.retain(|r| !r.eq_ignore_ascii_case(&repo)),
+            _ => {}
+        }
+    }
+    likes
+}
+
 /// Answers as gizlet.io would; approves the sign-in on the second time it is asked.
 /// An `old` site does not know `PUT /api/v1/me/device` yet.
 fn answer(seen: &[Seen], request: &Seen, port: u16, forgotten: &AtomicBool, old: &AtomicBool) -> (u16, Vec<u8>) {
@@ -64,6 +82,26 @@ fn answer(seen: &[Seen], request: &Seen, port: u16, forgotten: &AtomicBool, old:
             let said: serde_json::Value = serde_json::from_str(&request.body).unwrap();
             json(200, serde_json::json!({ "id": "s1", "client_id": "gizlet-os", "name": said["name"], "model": said["model"], "os_version": said["os_version"] }))
         }
+        ("GET", "/api/v1/me/likes") => match request.headers.get("authorization").map(String::as_str) {
+            Some(a) if a.starts_with("Bearer session-") => json(200, serde_json::json!({ "likes": likes_before(seen) })),
+            _ => json(401, serde_json::json!({ "error": { "code": "unauthorized", "message": "sign in first" } })),
+        },
+        ("PUT" | "DELETE", p) if p.starts_with("/api/v1/me/likes/") => match request.headers.get("authorization").map(String::as_str) {
+            Some(a) if a.starts_with("Bearer session-") => {
+                let repo = p.trim_start_matches("/api/v1/me/likes/").to_string();
+                let mut likes = likes_before(seen);
+                let liked = request.method == "PUT";
+                if liked {
+                    if !likes.iter().any(|r| r.eq_ignore_ascii_case(&repo)) {
+                        likes.push(repo.clone());
+                    }
+                } else {
+                    likes.retain(|r| !r.eq_ignore_ascii_case(&repo));
+                }
+                json(200, serde_json::json!({ "repo": repo, "liked": liked, "likes": likes.len() }))
+            }
+            _ => json(401, serde_json::json!({ "error": { "code": "unauthorized", "message": "sign in first" } })),
+        },
         ("GET", "/api/v1/resolve") => {
             let repo = request.path.split("url=").nth(1).unwrap().replace("%2F", "/");
             json(200, serde_json::json!({ "repo": repo }))
@@ -341,4 +379,59 @@ fn gizlet_mirror_allows_local_http_for_account_and_downloads() {
 
     let logout = run_cli(&["store", "logout"]);
     assert!(logout.status.success(), "{logout:?}");
+}
+
+#[test]
+fn liking_a_gizlet_uses_the_device_session_and_needs_no_qr() {
+    let dir = TestDir(std::env::temp_dir().join(format!("gizlet-store-likes-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&dir.0);
+    fs::create_dir_all(&dir.0).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    fake_curl(&dir.0.join("bin"), port);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || serve(listener, log, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true))));
+
+    // Without a session the like is refused before any request.
+    let anonymous = cli(&dir.0, &origin, &["store", "like", "github.com/fixture/b"], &[]);
+    assert!(!anonymous.status.success(), "{anonymous:?}");
+    assert!(String::from_utf8_lossy(&anonymous.stderr).contains("sign in first"), "{anonymous:?}");
+    assert!(seen.lock().unwrap().iter().all(|s| !s.path.starts_with("/api/v1/me/likes")), "no like request without a session");
+
+    let login = cli(&dir.0, &origin, &["store", "login"], &[]);
+    assert!(login.status.success(), "{login:?}");
+
+    let likes = cli(&dir.0, &origin, &["store", "likes"], &[]);
+    assert!(likes.status.success(), "{likes:?}");
+    assert_eq!(String::from_utf8_lossy(&likes.stdout).trim(), "no liked gizlets");
+
+    let like = cli(&dir.0, &origin, &["store", "like", "github.com/fixture/b"], &[]);
+    assert!(like.status.success(), "{like:?}");
+    assert_eq!(String::from_utf8_lossy(&like.stdout).trim(), "liked github.com/fixture/b (1 likes)");
+    {
+        let requests = seen.lock().unwrap();
+        let put = requests.iter().find(|s| s.method == "PUT" && s.path == "/api/v1/me/likes/github.com/fixture/b").expect("a like request");
+        assert_eq!(put.headers.get("authorization").map(String::as_str), Some("Bearer session-1"));
+    }
+
+    let likes = cli(&dir.0, &origin, &["store", "likes"], &[]);
+    assert_eq!(String::from_utf8_lossy(&likes.stdout).trim(), "github.com/fixture/b");
+    // Liking again keeps one like.
+    let again = cli(&dir.0, &origin, &["store", "like", "github.com/fixture/b"], &[]);
+    assert_eq!(String::from_utf8_lossy(&again.stdout).trim(), "liked github.com/fixture/b (1 likes)");
+
+    let unlike = cli(&dir.0, &origin, &["store", "unlike", "github.com/fixture/b"], &[]);
+    assert!(unlike.status.success(), "{unlike:?}");
+    assert_eq!(String::from_utf8_lossy(&unlike.stdout).trim(), "no longer liking github.com/fixture/b (0 likes)");
+    let likes = cli(&dir.0, &origin, &["store", "likes"], &[]);
+    assert_eq!(String::from_utf8_lossy(&likes.stdout).trim(), "no liked gizlets");
+    assert!(seen.lock().unwrap().iter().any(|s| s.method == "DELETE" && s.path == "/api/v1/me/likes/github.com/fixture/b"
+        && s.headers.get("authorization").map(String::as_str) == Some("Bearer session-1")));
+
+    let logout = cli(&dir.0, &origin, &["store", "logout"], &[]);
+    assert!(logout.status.success(), "{logout:?}");
+    let after = cli(&dir.0, &origin, &["store", "likes"], &[]);
+    assert!(!after.status.success(), "{after:?}");
 }

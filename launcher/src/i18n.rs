@@ -305,6 +305,11 @@ strings! {
     StoreOrganization => "组织", "Organization";
     StoreFollowers => "{} 位关注者", "{} followers";
     StoreLikeComment => "点赞和评论", "Like & Comment";
+    StoreCommentWeb => "评论与网页", "Comments & Web";
+    StoreLike => "点赞", "Like";
+    StoreUnlike => "取消点赞", "Unlike";
+    StoreLiked => "已点赞", "Liked";
+    StoreFollowNoteSignedIn => "喜欢就点个赞；评论和关注开发者请用手机扫码。", "Like it right here; scan with your phone to comment or follow its developer.";
     StoreWebsite => "网站", "Website";
     StoreFollowNote => "喜欢的话，用手机扫码去网页点赞、评论，或关注开发者。", "Like it? Scan with your phone to like it and comment on the web, or follow its developer.";
     StoreScanPhone => "用手机扫码打开", "Scan with your phone";

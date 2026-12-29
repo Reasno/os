@@ -318,6 +318,8 @@ impl Row {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DetailFocus {
     Actions(usize),
+    /// The in-store Like button, shown only while the device is signed in.
+    Like,
     Shots(usize),
     About,
     /// A link to follow from a phone (`Detail::follow_links`), whose QR code the page shows.
@@ -341,6 +343,10 @@ pub struct DetailView {
     pub qr: Option<usize>,
     /// The channel Install installs from, chosen on the page before it is installed.
     pub channel: Option<Channel>,
+    /// Whether the signed-in device likes this gizlet; None until the account's likes are read.
+    pub liked: Option<bool>,
+    /// A like or unlike is on its way.
+    pub like_pending: bool,
 }
 
 impl DetailView {
@@ -726,6 +732,10 @@ enum Done {
     /// What installing the gizlet an app asked for would install, for its request in `file`.
     Requested { file: PathBuf, name: String, result: Result<(store::Offer, Channel), Error> },
     Detail { seq: u64, repo: String, result: Result<Box<Detail>, Error> },
+    /// The signed-in account's likes as repositories; `for_repo` is the page waiting for their state.
+    Likes { seq: u64, for_repo: String, result: Result<Vec<String>, Error> },
+    /// A like or unlike of `repo`, and its state as the account now has it.
+    Liked { seq: u64, repo: String, result: Result<store::LikeState, Error> },
     /// What each channel offers of the gizlet from this repository, for its menu.
     Channels(String, Result<Option<Channels>, Error>),
     Search(String, Result<Vec<Summary>, Error>),
@@ -771,6 +781,8 @@ pub enum Note {
     SignedIn(String),
     SignInFailed(Error),
     SignedOut,
+    /// Liking or unliking failed; a 401 means the session expired.
+    LikeFailed(Error),
     /// An install an app asked for, accepted in the Launcher, is queued; its request in `file` is answered.
     RequestQueued { file: PathBuf, name: String },
     /// It turned out not to be an app, which is all apps may ask for.
@@ -919,6 +931,8 @@ pub struct Storefront {
     detail_cache: HashMap<String, (Detail, f64)>,
     /// Monotonic generation bumped on sign-out / site switch so in-flight private detail replies drop.
     detail_seq: u64,
+    /// Identifies the latest likes read or like toggle, so older replies drop.
+    like_seq: u64,
     /// Invalidates wrapped text and links even on a Ready → Ready refresh.
     pub detail_revision: u64,
     /// Lowercase repo keys with an in-flight detail fetch (dedupes rapid SWR re-opens).
@@ -1079,6 +1093,8 @@ impl Storefront {
             if matches!(detail.data, Load::Loading) {
                 self.open(&detail.repo, detail.preview);
             } else {
+                let repo = detail.repo.clone();
+                let has_data = matches!(detail.data, Load::Ready(_));
                 self.detail = Some(DetailView {
                     repo: detail.repo,
                     preview: detail.preview,
@@ -1089,7 +1105,12 @@ impl Storefront {
                     about_step: detail.about_step,
                     about_steps: std::cell::Cell::new(0),
                     channel: None,
+                    liked: None,
+                    like_pending: false,
                 });
+                if has_data && self.account.is_some() {
+                    self.ask_likes(&repo);
+                }
             }
         }
         if self.browsing {
@@ -1191,6 +1212,7 @@ impl Storefront {
             updates_checked_at: f64::NEG_INFINITY,
             detail_cache: HashMap::new(),
             detail_seq: 0,
+            like_seq: 0,
             detail_revision: 0,
             detail_in_flight: HashSet::new(),
             app_update_cards: Vec::new(),
@@ -1358,6 +1380,7 @@ impl Storefront {
     /// Launcher found: it is signed out, with nothing to end.
     pub fn forget_account(&mut self) {
         self.account_seq += 1;
+        self.like_seq = self.like_seq.wrapping_add(1);
         self.account = None;
         self.invalidate_account_details();
     }
@@ -2626,7 +2649,59 @@ impl Storefront {
                         }
                         self.want_shown();
                     }
+                    if let Some(detail) = self.detail.as_ref().filter(|d| d.repo.eq_ignore_ascii_case(&repo)) {
+                        if self.account.is_some()
+                            && detail.data.ready().is_some()
+                            && detail.liked.is_none()
+                            && !detail.like_pending
+                        {
+                            let repo = detail.repo.clone();
+                            self.ask_likes(&repo);
+                        }
+                    }
                 }
+                Done::Likes { seq, for_repo, result } if seq == self.like_seq => match result {
+                    Ok(repos) => {
+                        if let Some(detail) = self.detail.as_mut().filter(|d| d.repo.eq_ignore_ascii_case(&for_repo)) {
+                            let liked = repos.iter().any(|r| r.eq_ignore_ascii_case(&detail.repo));
+                            detail.liked = Some(liked);
+                        }
+                    }
+                    Err(error) if matches!(error, Error::Api { status: 401, .. }) => {
+                        self.forget_account();
+                        notes.push(Note::LikeFailed(error));
+                    }
+                    Err(_) => {}
+                },
+                Done::Likes { .. } => {}
+                Done::Liked { seq, repo, result } if seq == self.like_seq => {
+                    if let Some(detail) = self.detail.as_mut().filter(|d| d.repo.eq_ignore_ascii_case(&repo)) {
+                        detail.like_pending = false;
+                    }
+                    match result {
+                        Ok(state) => {
+                            let key = repo.to_ascii_lowercase();
+                            if let Some((cached, _)) = self.detail_cache.get_mut(&key) {
+                                cached.summary.likes = state.likes;
+                            }
+                            if let Some(detail) = self.detail.as_mut().filter(|d| d.repo.eq_ignore_ascii_case(&repo)) {
+                                detail.liked = Some(state.liked);
+                                if let Some(preview) = detail.preview.as_mut() {
+                                    preview.likes = state.likes;
+                                }
+                                if let Load::Ready(data) = &mut detail.data {
+                                    data.summary.likes = state.likes;
+                                }
+                            }
+                        }
+                        Err(error) if matches!(error, Error::Api { status: 401, .. }) => {
+                            self.forget_account();
+                            notes.push(Note::LikeFailed(error));
+                        }
+                        Err(error) => notes.push(Note::LikeFailed(error)),
+                    }
+                }
+                Done::Liked { .. } => {}
                 Done::Search(query, result) => {
                     if let Some(search) = self.search.as_mut().filter(|s| s.query == query) {
                         search.focus = 0;
@@ -3486,6 +3561,7 @@ impl Storefront {
             None => Load::Loading,
         };
         self.detail_revision = self.detail_revision.wrapping_add(1);
+        let cached_detail = matches!(data, Load::Ready(_));
         self.detail = Some(DetailView {
             repo: repo.to_string(),
             preview,
@@ -3496,7 +3572,12 @@ impl Storefront {
             about_step: 0,
             about_steps: std::cell::Cell::new(0),
             channel: None,
+            liked: None,
+            like_pending: false,
         });
+        if cached_detail && self.account.is_some() {
+            self.ask_likes(repo);
+        }
         self.want_shown();
         // Serve cached detail immediately (SWR), and revalidate in the background unless
         // fetched within the last 10s or already in flight.
@@ -3509,6 +3590,39 @@ impl Storefront {
         self.spawn(move |store| {
             let got = store.detail(&repo).map(Box::new);
             Done::Detail { seq, repo, result: got }
+        });
+    }
+
+    /// Reads which gizlets the signed-in account likes, for the open page's Like button.
+    fn ask_likes(&mut self, repo: &str) {
+        if self.account.is_none() {
+            return;
+        }
+        if let Some(detail) = self.detail.as_mut().filter(|d| d.repo.eq_ignore_ascii_case(repo)) {
+            detail.liked = None;
+        }
+        self.like_seq = self.like_seq.wrapping_add(1);
+        let seq = self.like_seq;
+        let for_repo = repo.to_string();
+        self.spawn(move |store| Done::Likes { seq, for_repo, result: store.liked_repos() });
+    }
+
+    /// Likes or unlikes the open gizlet as the device's account, if one is signed in
+    /// and the page knows its like state.
+    pub fn toggle_like(&mut self) {
+        let Some(detail) = self.detail.as_mut() else { return };
+        let Some(liked) = detail.liked else { return };
+        if self.account.is_none() || detail.like_pending || detail.data.ready().is_none() {
+            return;
+        }
+        let want = !liked;
+        detail.like_pending = true;
+        self.like_seq = self.like_seq.wrapping_add(1);
+        let seq = self.like_seq;
+        let repo = detail.repo.clone();
+        self.spawn(move |store| {
+            let result = store.set_liked(&repo, want);
+            Done::Liked { seq, repo: repo.clone(), result }
         });
     }
 
@@ -3639,17 +3753,26 @@ impl Storefront {
             }
             _ => {}
         }
+        // The Like button is shown only once the account's like state for this page is known.
+        let can_like = detail.data.ready().is_some() && detail.liked.is_some() && self.account.is_some();
         detail.about_step = 0;
         detail.focus = match (detail.focus, action) {
             (DetailFocus::Actions(i), Action::Left) => DetailFocus::Actions(i.saturating_sub(1)),
             (DetailFocus::Actions(i), Action::Right) => DetailFocus::Actions((i + 1).min(offers.saturating_sub(1))),
+            (DetailFocus::Actions(_), Action::Down) if can_like => DetailFocus::Like,
             (DetailFocus::Actions(_), Action::Down) if shots > 0 => DetailFocus::Shots(0),
             (DetailFocus::Actions(_), Action::Down) => DetailFocus::About,
+            (DetailFocus::Like, Action::Down) if shots > 0 => DetailFocus::Shots(0),
+            (DetailFocus::Like, Action::Down) => DetailFocus::About,
+            (DetailFocus::Like, Action::Up) => DetailFocus::Actions(0),
+            (DetailFocus::Like, _) => DetailFocus::Like,
             (DetailFocus::Shots(i), Action::Left) => DetailFocus::Shots(i.saturating_sub(1)),
             (DetailFocus::Shots(i), Action::Right) => DetailFocus::Shots((i + 1).min(shots - 1)),
+            (DetailFocus::Shots(_), Action::Up) if can_like => DetailFocus::Like,
             (DetailFocus::Shots(_), Action::Up) => DetailFocus::Actions(0),
             (DetailFocus::Shots(_), Action::Down) => DetailFocus::About,
             (DetailFocus::About, Action::Up) if shots > 0 => DetailFocus::Shots(0),
+            (DetailFocus::About, Action::Up) if can_like => DetailFocus::Like,
             (DetailFocus::About, Action::Up) => DetailFocus::Actions(0),
             (DetailFocus::About, Action::Down) if links > 0 => DetailFocus::Links(0),
             (DetailFocus::Links(i), Action::Left) => DetailFocus::Links(i.saturating_sub(1)),
@@ -3661,6 +3784,9 @@ impl Storefront {
             }
             (focus, _) => focus,
         };
+        if matches!(detail.focus, DetailFocus::Like) && !can_like {
+            detail.focus = DetailFocus::Actions(0);
+        }
         if let DetailFocus::Actions(i) = detail.focus {
             detail.focus = DetailFocus::Actions(i.min(offers.saturating_sub(1)));
         }
@@ -5115,6 +5241,8 @@ mod tests {
             about_step: 0,
             about_steps: std::cell::Cell::new(0),
             channel: None,
+            liked: None,
+            like_pending: false,
         });
         let urls = s.visible_art_urls();
         assert!(urls.iter().any(|url| url.ends_with("shot-1.png")));
@@ -5641,6 +5769,8 @@ mod tests {
             about_step: 0,
             about_steps: std::cell::Cell::new(0),
             channel: None,
+            liked: None,
+            like_pending: false,
         });
         let update: UpdateStatus = serde_json::from_value(serde_json::json!({
             "repo": "github.com/gizlet/runtime-frt",
@@ -6882,4 +7012,128 @@ mod tests {
             t += delay;
         }
     }
+
+    #[test]
+    fn like_button_tracks_the_signed_in_account_and_keeps_its_count_in_sync() {
+        let mut s = front();
+        s.set_clock(100.0);
+        let repo = "github.com/Gizlet/Liked-App";
+        let detail: Detail = serde_json::from_value(serde_json::json!({
+            "repo": repo,
+            "id": "io.gizlet.liked_app",
+            "name": "Liked App",
+            "category": "game",
+            "likes": 5,
+            "device_screenshots": ["https://gizlet.io/shot.png"]
+        }))
+        .unwrap();
+        s.detail_cache.insert(repo.to_ascii_lowercase(), (detail.clone(), 99.0));
+        s.account = Some(Account {
+            origin: "https://gizlet.io".into(),
+            name: "Mae".into(),
+            email: "mae@example.com".into(),
+            user_id: "u-1".into(),
+            expires_at: None,
+        });
+        s.detail = Some(DetailView {
+            repo: repo.into(),
+            preview: Some(detail.summary.clone()),
+            data: Load::Ready(detail),
+            focus: DetailFocus::Actions(0),
+            viewer: None,
+            qr: None,
+            about_step: 0,
+            about_steps: std::cell::Cell::new(0),
+            channel: None,
+            liked: None,
+            like_pending: false,
+        });
+        let seq = s.like_seq;
+        s.send
+            .send(Done::Likes { seq, for_repo: repo.into(), result: Ok(vec!["github.com/gizlet/other".into()]) })
+            .unwrap();
+        let _ = s.poll();
+        let view = s.detail.as_ref().unwrap();
+        assert_eq!(view.liked, Some(false));
+        // Actions → Like → Shots → About, and back up through Like.
+        s.move_detail(Action::Down, 1);
+        assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::Like);
+        s.move_detail(Action::Down, 1);
+        assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::Shots(0));
+        s.move_detail(Action::Up, 1);
+        assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::Like);
+        s.move_detail(Action::Up, 1);
+        assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::Actions(0));
+        s.move_detail(Action::Down, 1);
+        s.move_detail(Action::Down, 1);
+        s.move_detail(Action::Down, 1);
+        assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::About);
+        s.move_detail(Action::Up, 1);
+        assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::Shots(0));
+        s.move_detail(Action::Up, 1);
+        assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::Like);
+
+        // The like lands: the page, its preview, the cached page and its summary count agree.
+        s.detail.as_mut().unwrap().like_pending = true;
+        s.like_seq = s.like_seq.wrapping_add(1);
+        let seq = s.like_seq;
+        s.send
+            .send(Done::Liked {
+                seq,
+                repo: repo.into(),
+                result: Ok(store::LikeState { repo: repo.into(), liked: true, likes: 6 }),
+            })
+            .unwrap();
+        let _ = s.poll();
+        let view = s.detail.as_ref().unwrap();
+        assert_eq!(view.liked, Some(true));
+        assert!(!view.like_pending);
+        assert_eq!(view.data.ready().unwrap().summary.likes, 6);
+        assert_eq!(view.preview.as_ref().unwrap().likes, 6);
+        assert_eq!(s.detail_cache[&repo.to_ascii_lowercase()].0.summary.likes, 6);
+
+        // A session the site no longer knows signs the device out and says why.
+        s.like_seq = s.like_seq.wrapping_add(1);
+        let seq = s.like_seq;
+        s.send
+            .send(Done::Liked {
+                seq,
+                repo: repo.into(),
+                result: Err(Error::Api { status: 401, code: "unauthorized".into(), message: "sign in first".into() }),
+            })
+            .unwrap();
+        let (notes, _) = s.poll();
+        assert!(notes.iter().any(|n| matches!(n, Note::LikeFailed(Error::Api { status: 401, .. }))));
+        assert!(s.account.is_none());
+        assert!(!s.detail_cache.contains_key(&repo.to_ascii_lowercase()));
+
+        // Signed out, the like row is not offered and focus never enters it.
+        let mut s = front();
+        let detail: Detail = serde_json::from_value(serde_json::json!({
+            "repo": "github.com/gizlet/plain",
+            "id": "io.gizlet.plain",
+            "name": "Plain",
+            "category": "game",
+        }))
+        .unwrap();
+        s.detail = Some(DetailView {
+            repo: "github.com/gizlet/plain".into(),
+            preview: None,
+            data: Load::Ready(detail),
+            focus: DetailFocus::Actions(0),
+            viewer: None,
+            qr: None,
+            about_step: 0,
+            about_steps: std::cell::Cell::new(0),
+            channel: None,
+            liked: None,
+            like_pending: false,
+        });
+        s.move_detail(Action::Down, 1);
+        assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::About);
+        s.detail.as_mut().unwrap().focus = DetailFocus::Like;
+        s.move_detail(Action::Down, 1);
+        assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::About, "a stale like focus leaves the hidden row");
+    }
+
 }

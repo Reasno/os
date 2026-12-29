@@ -10,7 +10,7 @@ use super::tile::Tile;
 use super::{approach, ease_out, initial_font_size, Shape, Ui};
 use crate::app::{App, Page, PlatformFilter, StoreDetailAssetProbe, STORE_COLUMNS, STORE_PAGE_SIZE};
 use crate::i18n::{human_size, T};
-use crate::storefront::{CatalogStatus, DetailFocus, JobStatus, Load, Offer, RowKind};
+use crate::storefront::{CatalogStatus, DetailFocus, DetailView, JobStatus, Load, Offer, RowKind};
 use gizlet_launcher::local_assets::StoreAssetReadiness;
 use gizlet_launcher::store::{Channel, Detail, Developer, Error, Link, Summary};
 use rayui::ffi::Color;
@@ -1515,7 +1515,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let lerp = |a: f32, b: f32| a + (b - a) * opened;
     let (hx, hy, hw, hh) = (lerp(from.0, header.0), lerp(from.1, header.1), lerp(from.2, header.2), lerp(from.3, header.3));
     let scroll_target = match view.focus {
-        DetailFocus::Actions(_) => action_scroll,
+        DetailFocus::Actions(_) | DetailFocus::Like => action_scroll,
         // Far enough to show the whole screenshot row above the hints,
         // without hiding its heading.
         DetailFocus::Shots(_) => {
@@ -1646,8 +1646,18 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         below += banner_space;
     }
 
+    // The in-store like, using the device's own Gizlet session, for signed-in devices.
+    let mut like_extra = 0.0;
+    if let Some(liked) = view.liked.filter(|_| app.store.account.is_some() && data.is_some()) {
+        let like_y = ay + ACTION_HEIGHT + if compact_detail { 14.0 } else { 22.0 } + below;
+        like_extra = 50.0 + if compact_detail { 12.0 } else { 20.0 };
+        if like_y + 50.0 >= 0.0 && like_y <= p.h {
+            like_button(ui, p, app, view, liked, MARGIN, like_y, a, dt);
+        }
+    }
+
     // Facts in a strip (culled when scrolled above/below viewport).
-    let fy = ay + ACTION_HEIGHT + if compact_detail { 16.0 } else { 26.0 } + below;
+    let fy = ay + ACTION_HEIGHT + if compact_detail { 16.0 } else { 26.0 } + below + like_extra;
     let fact_h = if compact_detail { 76.0 } else { 84.0 };
     if fy + fact_h >= 0.0 && fy <= p.h {
         let size = data.and_then(|d| d.package_here()).and_then(|p| p.total_size()).map(human_size);
@@ -1870,6 +1880,37 @@ fn flame(p: &Painter, cx: f32, cy: f32, s: f32, c: Color, core: Color) {
     p.triangle((cx - cr * 0.95, cb - cr * 0.25), (cx + cr * 0.1, cb - cr * 2.3), (cx + cr * 0.95, cb - cr * 0.25), core);
 }
 
+/// A heart, for likes, drawn solid at (cx, cy) about `s` wide.
+fn heart(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
+    let lobe = s * 0.27;
+    let top = cy - s * 0.14;
+    p.circle(cx - s * 0.24, top, lobe, c);
+    p.circle(cx + s * 0.24, top, lobe, c);
+    p.triangle((cx - s * 0.5, cy - s * 0.03), (cx, cy + s * 0.46), (cx + s * 0.5, cy - s * 0.03), c);
+}
+
+/// The open page's Like button: in the accent colour once liked, ringed while focused,
+/// dimmed while the request is on its way.
+#[allow(clippy::too_many_arguments)]
+fn like_button(ui: &mut Ui, p: &mut Painter, app: &App, view: &DetailView, liked: bool, x: f32, y: f32, a: f32, dt: f32) {
+    let pal = p.colors();
+    const H: f32 = 46.0;
+    let focused = view.focus == DetailFocus::Like;
+    let pop = if focused { ui.list_pop.update((47, 0), dt) } else { ui.list_pop.update((47, 99), dt) };
+    let label = app.t(if liked { T::StoreLiked } else { T::StoreLike });
+    let label_w = p.measure(label, 21.0, Weight::Bold);
+    let w = label_w + 74.0;
+    let opacity = a * if view.like_pending { 0.55 } else { 1.0 };
+    let bg = if liked { alpha(FLAME, 0.18 * opacity) } else { alpha(pal.surface_variant, opacity) };
+    let text_c = if liked { alpha(FLAME, opacity) } else { alpha(pal.on_surface, opacity) };
+    p.rect(x, y, w, H, H / 2.0, bg);
+    heart(p, x + 29.0, y + H / 2.0, 22.0, text_c);
+    p.text_mid(&label, x + 48.0, y + H / 2.0, 21.0, Weight::Bold, text_c);
+    if focused {
+        super::glyphs::tight_ring(p, x, y, w, H, H / 2.0, pop);
+    }
+}
+
 /// A developer's picture as a disc `size` wide at (x, cy), or their initial until it arrives. Returns its width.
 #[allow(clippy::too_many_arguments)]
 fn avatar(ui: &mut Ui, p: &mut Painter, app: &App, dev: &Developer, x: f32, cy: f32, size: f32, a: f32) -> f32 {
@@ -1907,6 +1948,8 @@ fn avatar(ui: &mut Ui, p: &mut Painter, app: &App, dev: &Developer, x: f32, cy: 
 /// What a link is called on its chip: the gizlet's page is where to like it and comment.
 fn link_label(app: &App, link: &Link) -> String {
     match link.kind.as_str() {
+        // Once the device can like in the Store, the page's QR code is for commenting on the web.
+        "community" if app.store.account.is_some() => app.t(T::StoreCommentWeb).into(),
         "community" => app.t(T::StoreLikeComment).into(),
         "website" => app.t(T::StoreWebsite).into(),
         _ if link.name.is_empty() => link.shown.clone(),
@@ -1968,7 +2011,8 @@ fn developer_section(ui: &mut Ui, p: &mut Painter, app: &App, d: &Detail, links:
             ly += 6.0;
         }
     }
-    let follow_lines = p.wrap(app.t(T::StoreFollowNote), right - MARGIN, 20.0, Weight::Regular);
+    let note = if app.store.account.is_some() { T::StoreFollowNoteSignedIn } else { T::StoreFollowNote };
+    let follow_lines = p.wrap(app.t(note), right - MARGIN, 20.0, Weight::Regular);
     for line in follow_lines.iter().take(2) {
         if visible {
             p.text_mid(line, MARGIN, ly + 12.0, 20.0, Weight::Regular, dim);
@@ -2058,6 +2102,12 @@ fn detail_hints(p: &mut Painter, app: &App, focus: DetailFocus, offers: &[Offer]
     }
     let verb = match focus {
         DetailFocus::Actions(index) => offers.get(index).map(offer_verb),
+        DetailFocus::Like => app
+            .store
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.liked)
+            .map(|liked| if liked { T::StoreUnlike } else { T::StoreLike }),
         DetailFocus::Shots(_) => Some(T::StoreFullScreen),
         DetailFocus::Links(_) => Some(T::StoreShowQr),
         DetailFocus::About => None,
