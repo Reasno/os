@@ -12,7 +12,7 @@ use super::config::{
 };
 use super::keymap::{
     compensate_swap_ab, key_name, resolve_key, PhysicalButton, BUS_BLUETOOTH, EV_KEY, EV_MSC,
-    EV_SYN, KEY_MUTE, KEY_VOLUMEDOWN, KEY_VOLUMEUP, MSC_SCAN, SYN_REPORT,
+    EV_SYN, KEY_MUTE, KEY_VOLUMEDOWN, KEY_VOLUMEUP, MSC_SCAN, SYN_DROPPED, SYN_REPORT,
 };
 #[cfg(any(target_os = "linux", test))]
 use super::DaemonEvent;
@@ -217,10 +217,18 @@ impl KeyRouter {
         self.node_macs.insert(node_id, canonical_mac(mac));
     }
 
-    pub fn remove_node(&mut self, node_id: u64) -> Vec<RouterEffect> {
+    fn reset_node_state(&mut self, node_id: u64, remove_mac: bool) -> Vec<RouterEffect> {
         self.pending_scan.remove(&node_id);
+        let had_voice = self
+            .pressed_targets
+            .iter()
+            .any(|((nid, _), target)| *nid == node_id && *target == RemoteTarget::ActionVoice);
         self.pressed_targets.retain(|(nid, _), _| *nid != node_id);
-        let mac = self.node_macs.remove(&node_id);
+        let mac = if remove_mac {
+            self.node_macs.remove(&node_id)
+        } else {
+            self.node_macs.get(&node_id).cloned()
+        };
         let before = self.latched.len();
         self.latched.retain(|(nid, _), _| *nid != node_id);
         let mut effects = Vec::new();
@@ -228,12 +236,20 @@ impl KeyRouter {
             effects.push(RouterEffect::UpdateUhid(self.aggregate_buttons()));
         }
         if let Some(m) = mac {
-            let still_present = self.node_macs.values().any(|other| other == &m);
-            if !still_present && self.voice_held.remove(&m) {
+            let stop_voice = if remove_mac {
+                !self.node_macs.values().any(|other| other == &m)
+            } else {
+                had_voice
+            };
+            if stop_voice && self.voice_held.remove(&m) {
                 effects.push(RouterEffect::VoiceStop(m));
             }
         }
         effects
+    }
+
+    pub fn remove_node(&mut self, node_id: u64) -> Vec<RouterEffect> {
+        self.reset_node_state(node_id, true)
     }
 
     pub fn aggregate_buttons(&self) -> BTreeSet<PhysicalButton> {
@@ -272,6 +288,11 @@ impl KeyRouter {
         if ev_type == EV_MSC && code == MSC_SCAN {
             self.pending_scan.insert(node_id, value as u32);
             return Vec::new();
+        }
+        if ev_type == EV_SYN && code == SYN_DROPPED {
+            // Evdev ring overflow (common around suspend/resume): release any latched
+            // buttons or voice hold from this node while keeping it registered.
+            return self.reset_node_state(node_id, false);
         }
         if ev_type == EV_SYN && code == SYN_REPORT {
             self.pending_scan.remove(&node_id);
@@ -591,6 +612,7 @@ impl PowerLease {
 
     pub fn acquire_screen_off(&mut self, sock_path: &Path) -> bool {
         if let Ok(mut s) = UnixStream::connect(sock_path) {
+            let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(200)));
             if s.write_all(b"screen off\n").is_ok() {
                 let _ = s.set_nonblocking(true);
                 self.stream = Some(s);
@@ -598,6 +620,17 @@ impl PowerLease {
                 self.read_buf.clear();
                 return true;
             }
+        }
+        false
+    }
+
+    /// Sends a one-shot `"screen on\n"` wake request to `gizlet-power` without
+    /// acquiring or holding a lease (used when the remote Power key wakes a
+    /// screen blanked by background playback or another app's lease).
+    pub fn request_screen_on(&self, sock_path: &Path) -> bool {
+        if let Ok(mut s) = UnixStream::connect(sock_path) {
+            let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(200)));
+            return s.write_all(b"screen on\n").is_ok();
         }
         false
     }
@@ -942,6 +975,11 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
     let atvv = atvv::spawn(device_dir.clone(), cfg, Arc::clone(&emit));
     let mut uhid = UhidLifecycle::<UhidGamepad>::default();
     let mut power = PowerLease::default();
+    let mut screen_watch = crate::remote::awake::ScreenWatch::connect_default();
+    let mut atvv_screen_off = power.screen_off || screen_watch.screen_off;
+    if atvv_screen_off {
+        atvv.send(AtvvCmd::SetScreenOff(true));
+    }
     let mut discovered_remotes = refresh_bluez_remote_macs(&atvv);
     let mut nodes: HashMap<PathBuf, OpenEvdev> = HashMap::new();
     let mut next_node_id = 1u64;
@@ -958,13 +996,14 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
         &discovered_remotes,
         true,
     );
-    apply_effects(eff, &mut uhid, &mut power, &mut router, &atvv, &emit);
+    apply_effects(eff, &mut uhid, &mut power, &mut router, &atvv, &emit, screen_watch.screen_off);
     sync_uhid(&mut uhid, &nodes, &router);
 
     loop {
         if SHUTDOWN_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
             break;
         }
+        screen_watch.reconnect_if_needed();
         if last_discovery_poll.elapsed() >= Duration::from_secs(4) {
             last_discovery_poll = Instant::now();
             discovered_remotes = refresh_bluez_remote_macs(&atvv);
@@ -976,7 +1015,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
                 &discovered_remotes,
                 false,
             );
-            apply_effects(eff, &mut uhid, &mut power, &mut router, &atvv, &emit);
+            apply_effects(eff, &mut uhid, &mut power, &mut router, &atvv, &emit, screen_watch.screen_off);
             sync_uhid(&mut uhid, &nodes, &router);
         }
 
@@ -1000,7 +1039,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
             });
         }
 
-        // Poll fds (inotify + evdev nodes + IPC readers + power lease socket)
+        // Poll fds (inotify + evdev nodes + IPC readers + power lease/screen-watch sockets)
         let mut pollfds: Vec<libc::pollfd> = Vec::new();
         pollfds.push(libc::pollfd {
             fd: listener.as_raw_fd(),
@@ -1020,6 +1059,15 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
             let idx = pollfds.len();
             pollfds.push(libc::pollfd {
                 fd: ps.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            idx
+        });
+        let screen_watch_idx = screen_watch.raw_fd().map(|fd| {
+            let idx = pollfds.len();
+            pollfds.push(libc::pollfd {
+                fd,
                 events: libc::POLLIN,
                 revents: 0,
             });
@@ -1054,8 +1102,22 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
         if let Some(p_idx) = power_idx {
             if pollfds[p_idx].revents != 0 && power.poll_updates() {
                 router.screen_off = power.screen_off;
-                atvv.send(AtvvCmd::SetScreenOff(power.screen_off));
             }
+        }
+        if let Some(sw_idx) = screen_watch_idx {
+            if pollfds[sw_idx].revents != 0 && screen_watch.poll_read() == Some(true) {
+                // External screen-off (background playback or suspend): release any
+                // latched buttons at the transition while keeping `router.screen_off`
+                // tied strictly to our own lock lease so volume keys and wake presses
+                // remain usable during screen-off playback.
+                let clear_eff = router.clear_all();
+                apply_effects(clear_eff, &mut uhid, &mut power, &mut router, &atvv, &emit, screen_watch.screen_off);
+            }
+        }
+        let next_atvv_screen_off = power.screen_off || screen_watch.screen_off;
+        if next_atvv_screen_off != atvv_screen_off {
+            atvv_screen_off = next_atvv_screen_off;
+            atvv.send(AtvvCmd::SetScreenOff(atvv_screen_off));
         }
 
         // Sync discovered ATVV macs into router and upgrade already-open nodes immediately.
@@ -1075,7 +1137,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
                     &discovered_remotes,
                     false,
                 );
-                apply_effects(eff, &mut uhid, &mut power, &mut router, &atvv, &emit);
+                apply_effects(eff, &mut uhid, &mut power, &mut router, &atvv, &emit, screen_watch.screen_off);
                 sync_uhid(&mut uhid, &nodes, &router);
             }
         }
@@ -1105,8 +1167,11 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
                 )
             };
             if n <= 0 {
-                if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
-                    continue;
+                if n < 0 {
+                    let kind = std::io::Error::last_os_error().kind();
+                    if matches!(kind, std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) {
+                        continue;
+                    }
                 }
                 dead_paths.push(path.clone());
                 continue;
@@ -1114,14 +1179,14 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
             let count = (n as usize) / std::mem::size_of::<libc::input_event>();
             for ev in &ev_buf[..count] {
                 let effects = router.handle_event(node.id, node.role, ev.type_, ev.code, ev.value);
-                apply_effects(effects, &mut uhid, &mut power, &mut router, &atvv, &emit);
+                apply_effects(effects, &mut uhid, &mut power, &mut router, &atvv, &emit, screen_watch.screen_off);
             }
         }
         if !dead_paths.is_empty() {
             for p in dead_paths {
                 if let Some(old) = nodes.remove(&p) {
                     let effects = router.remove_node(old.id);
-                    apply_effects(effects, &mut uhid, &mut power, &mut router, &atvv, &emit);
+                    apply_effects(effects, &mut uhid, &mut power, &mut router, &atvv, &emit, screen_watch.screen_off);
                 }
             }
             sync_uhid(&mut uhid, &nodes, &router);
@@ -1164,11 +1229,16 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
                                 &mut uhid,
                                 &mut power,
                                 &emit,
+                                screen_watch.screen_off,
                             );
                         }
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
                 Err(_) => drop_clients.push(i),
             }
         }
@@ -1200,7 +1270,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
                     &discovered_remotes,
                     false,
                 );
-                apply_effects(eff, &mut uhid, &mut power, &mut router, &atvv, &emit);
+                apply_effects(eff, &mut uhid, &mut power, &mut router, &atvv, &emit, screen_watch.screen_off);
                 sync_uhid(&mut uhid, &nodes, &router);
             }
         }
@@ -1239,25 +1309,26 @@ fn handle_ipc_cmd(
     uhid: &mut UhidLifecycle<UhidGamepad>,
     power: &mut PowerLease,
     emit: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
+    external_screen_off: bool,
 ) {
     match cmd {
         DaemonCommand::Reload => {
             let new_cfg = RemoteConfig::load(device_dir);
             let eff = router.set_config(new_cfg.clone());
-            apply_effects(eff, uhid, power, router, atvv, emit);
+            apply_effects(eff, uhid, power, router, atvv, emit, external_screen_off);
             atvv.send(AtvvCmd::ConfigChanged(new_cfg));
             // Rescan all /dev/input/event* so newly enabled/disabled devices grab/release immediately
             for (_, old) in nodes.drain() {
                 let eff = router.remove_node(old.id);
-                apply_effects(eff, uhid, power, router, atvv, emit);
+                apply_effects(eff, uhid, power, router, atvv, emit, external_screen_off);
             }
             let eff = scan_input_nodes(nodes, next_node_id, router, discovered_remotes, false);
-            apply_effects(eff, uhid, power, router, atvv, emit);
+            apply_effects(eff, uhid, power, router, atvv, emit, external_screen_off);
             sync_uhid(uhid, nodes, router);
         }
         DaemonCommand::SetSwapAb { swap_ab } => {
             let eff = router.set_swap_ab(swap_ab);
-            apply_effects(eff, uhid, power, router, atvv, emit);
+            apply_effects(eff, uhid, power, router, atvv, emit, external_screen_off);
         }
         DaemonCommand::SetTextMode { active, session_id } => {
             ownership.set_text_mode(client_id, active);
@@ -1275,6 +1346,7 @@ fn handle_ipc_cmd(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn apply_effects(
     effects: Vec<RouterEffect>,
     uhid: &mut UhidLifecycle<UhidGamepad>,
@@ -1282,6 +1354,7 @@ fn apply_effects(
     router: &mut KeyRouter,
     atvv: &AtvvHandle,
     emit: &Arc<dyn Fn(DaemonEvent) + Send + Sync>,
+    external_screen_off: bool,
 ) {
     for eff in effects {
         match eff {
@@ -1298,13 +1371,20 @@ fn apply_effects(
             }
             RouterEffect::VolumeCmd(cmd) => send_volume_cmd(cmd),
             RouterEffect::PowerKey(action) => {
+                // If gizlet-power already blanked the screen (e.g. background playback
+                // or another app's lease) and we do not hold our own screen-off lease,
+                // wake the screen instead of stacking a second `screen off` lease.
+                if action == PowerKeyAction::ScreenToggle && !power.screen_off && external_screen_off {
+                    let _ = power.request_screen_on(Path::new(POWER_SOCK_PATH));
+                    continue;
+                }
                 let blanked = power.handle_power_key(action);
                 if action == PowerKeyAction::ScreenToggle {
                     router.screen_off = blanked;
-                    atvv.send(AtvvCmd::SetScreenOff(blanked));
+                    atvv.send(AtvvCmd::SetScreenOff(blanked || external_screen_off));
                     if blanked {
                         let clear_eff = router.clear_all();
-                        apply_effects(clear_eff, uhid, power, router, atvv, emit);
+                        apply_effects(clear_eff, uhid, power, router, atvv, emit, external_screen_off);
                     }
                 }
             }
@@ -2086,5 +2166,69 @@ mod tests {
             uhid.sync(true, || -> Result<FakePad, &str> { Err("unavailable again") }, empty, record_replay),
             Some("unavailable again")
         );
+    }
+
+    #[test]
+    fn syn_dropped_releases_latched_keys_and_voice_without_unlinking_node() {
+        use super::super::keymap::KEY_SEARCH;
+
+        let mut cfg = RemoteConfig::default();
+        let mac = "AA:11:22:33:44:55";
+        cfg.get_or_insert_mut(mac, "ATVV Remote");
+        let mut router = KeyRouter::new(cfg, false);
+        router.set_atvv_macs(HashSet::from([mac.to_string()]));
+        router.register_node(1, mac);
+
+        // Hold both a gamepad button and the ATVV voice button.
+        assert_eq!(
+            router.handle_event(1, NodeRole::RemoteGrab, EV_KEY, KEY_SELECT, 1),
+            vec![RouterEffect::UpdateUhid(BTreeSet::from([PhysicalButton::East]))]
+        );
+        assert_eq!(
+            router.handle_event(1, NodeRole::RemoteGrab, EV_KEY, KEY_SEARCH, 1),
+            vec![RouterEffect::VoiceStart(mac.to_string())]
+        );
+
+        // SYN_DROPPED releases both the latched gamepad button and the voice hold.
+        let eff = router.handle_event(1, NodeRole::RemoteGrab, EV_SYN, SYN_DROPPED, 0);
+        assert!(eff.contains(&RouterEffect::UpdateUhid(BTreeSet::new())));
+        assert!(eff.contains(&RouterEffect::VoiceStop(mac.to_string())));
+        assert!(router.aggregate_buttons().is_empty());
+
+        // The node remains registered so subsequent key presses still route normally.
+        assert_eq!(
+            router.handle_event(1, NodeRole::RemoteGrab, EV_KEY, KEY_SELECT, 1),
+            vec![RouterEffect::UpdateUhid(BTreeSet::from([PhysicalButton::East]))]
+        );
+    }
+
+    #[test]
+    fn request_screen_on_sends_oneshot_wake_without_holding_lease() {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gizlet-power-wake-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("power.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let power = PowerLease::default();
+        assert!(!power.screen_off);
+        assert!(power.request_screen_on(&sock));
+        assert!(!power.screen_off);
+
+        let (mut server, _) = listener.accept().unwrap();
+        let mut received = String::new();
+        server.read_to_string(&mut received).unwrap();
+        assert_eq!(received, "screen on\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
